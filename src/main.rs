@@ -95,6 +95,7 @@ struct LauncherApp {
     busy: bool,
     started_once: bool,
     confirm_exit: bool,
+    confirm_settings: bool,
     allow_close: bool,
     pending_exit: bool,
     abort: Arc<AtomicBool>,
@@ -124,6 +125,7 @@ impl LauncherApp {
             busy: false,
             started_once: false,
             confirm_exit: false,
+            confirm_settings: false,
             allow_close: false,
             pending_exit: false,
             abort: Arc::new(AtomicBool::new(false)),
@@ -584,6 +586,7 @@ impl LauncherApp {
 
     fn open_settings(&mut self) {
         if self.any_running() {
+            self.confirm_settings = true;
             self.footer = "请先停止全部命令，再修改配置。".into();
             return;
         }
@@ -664,15 +667,26 @@ impl LauncherApp {
                         .map(|r| r.status.as_str())
                         .unwrap_or("未启动");
                     let running = self.command_running(index);
-                    let response = ui
-                        .group(|ui| {
+                    let selected = self.selected == index;
+                    let fill = if selected {
+                        Color32::from_rgb(36, 64, 82)
+                    } else {
+                        Color32::TRANSPARENT
+                    };
+                    let chip = egui::Frame::group(ui.style())
+                        .fill(fill)
+                        .show(ui, |ui| {
                             ui.horizontal(|ui| {
-                                ui.label(&cmd.name);
-                                ui.colored_label(status_color(status), status);
-                            });
-                        })
+                                status_dot(ui, status);
+                                ui.add(egui::Label::new(&cmd.name).sense(egui::Sense::click()))
+                            })
+                            .inner
+                        });
+                    let response = chip
                         .response
-                        .interact(egui::Sense::click());
+                        .interact(egui::Sense::click())
+                        .union(chip.inner)
+                        .on_hover_text(status);
                     if response.clicked() || response.secondary_clicked() {
                         self.selected = index;
                     }
@@ -698,20 +712,6 @@ impl LauncherApp {
         });
 
         egui::CentralPanel::default().show(ctx, |ui| {
-            let mut pending = None;
-            ui.horizontal_wrapped(|ui| {
-                for (index, cmd) in self.config.commands.iter().enumerate() {
-                    let selected = self.selected == index;
-                    let running = self.command_running(index);
-                    let response = ui.selectable_label(selected, &cmd.name);
-                    if response.clicked() || response.secondary_clicked() {
-                        self.selected = index;
-                    }
-                    command_context_menu(response, self.busy, running, index, &mut pending);
-                }
-            });
-            apply_command_action(self, pending);
-            ui.separator();
             let logs = self.runtimes.get(self.selected).map(|r| &r.logs);
             let log_count = logs.map(|items| items.len()).unwrap_or(0);
             ScrollArea::both()
@@ -908,6 +908,19 @@ impl App for LauncherApp {
                 });
         }
 
+        if self.confirm_settings {
+            egui::Window::new("无法修改配置")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .show(ctx, |ui| {
+                    ui.label("当前还有命令在运行。请先停止全部命令，再修改配置。");
+                    if ui.button("知道了").clicked() {
+                        self.confirm_settings = false;
+                    }
+                });
+        }
+
         ctx.request_repaint_after(std::time::Duration::from_millis(80));
     }
 
@@ -978,13 +991,14 @@ fn labeled_multiline(ui: &mut egui::Ui, label: &str, value: &mut String) {
     );
 }
 
-fn status_color(status: &str) -> Color32 {
-    match status {
-        "运行中" => Color32::from_rgb(63, 185, 80),
-        "启动中" => Color32::from_rgb(210, 153, 34),
+fn status_dot(ui: &mut egui::Ui, status: &str) {
+    let color = match status {
+        "运行中" | "启动中" => Color32::from_rgb(63, 185, 80),
         "失败" | "已退出" => Color32::from_rgb(248, 81, 73),
         _ => Color32::from_rgb(154, 154, 154),
-    }
+    };
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
+    ui.painter().circle_filled(rect.center(), 4.0, color);
 }
 
 fn setup_fonts(ctx: &egui::Context) {
