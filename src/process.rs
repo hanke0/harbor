@@ -32,6 +32,7 @@ pub enum Event {
     },
     Footer(String),
     Idle,
+    ExitReady,
 }
 
 pub fn hidden_command(program: &str) -> Command {

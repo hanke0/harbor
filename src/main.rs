@@ -4,7 +4,7 @@ mod config;
 mod process;
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -96,7 +96,9 @@ struct LauncherApp {
     started_once: bool,
     confirm_exit: bool,
     allow_close: bool,
+    pending_exit: bool,
     abort: Arc<AtomicBool>,
+    jobs: Arc<AtomicUsize>,
     pids: Arc<Mutex<Vec<Option<u32>>>>,
     tx: SyncSender<Event>,
     rx: Receiver<Event>,
@@ -123,7 +125,9 @@ impl LauncherApp {
             started_once: false,
             confirm_exit: false,
             allow_close: false,
+            pending_exit: false,
             abort: Arc::new(AtomicBool::new(false)),
+            jobs: Arc::new(AtomicUsize::new(0)),
             pids,
             tx,
             rx,
@@ -133,6 +137,65 @@ impl LauncherApp {
 
     fn any_running(&self) -> bool {
         self.runtimes.iter().any(RuntimeCmd::is_running)
+    }
+
+    fn spawn_job(&self, work: impl FnOnce() + Send + 'static) {
+        self.jobs.fetch_add(1, Ordering::SeqCst);
+        let jobs = self.jobs.clone();
+        thread::spawn(move || {
+            let _guard = JobGuard(jobs);
+            work();
+        });
+    }
+
+    fn needs_stop_before_close(&self) -> bool {
+        self.busy || self.any_running() || self.jobs.load(Ordering::SeqCst) > 0
+    }
+
+    fn begin_exit(&mut self) {
+        if self.pending_exit {
+            return;
+        }
+        self.pending_exit = true;
+        self.confirm_exit = false;
+        if !self.needs_stop_before_close() {
+            self.allow_close = true;
+            return;
+        }
+        self.abort.store(true, Ordering::SeqCst);
+        self.busy = true;
+        self.footer = "正在停止命令，完成后关闭窗口…".into();
+        let commands = self.config.commands.clone();
+        let generations: Vec<u64> = (0..commands.len())
+            .map(|index| self.current_generation(index))
+            .collect();
+        let tx = self.tx.clone();
+        let pids = self.pids.clone();
+        let jobs = self.jobs.clone();
+        self.spawn_job(move || {
+            while jobs.load(Ordering::SeqCst) > 1 {
+                thread::sleep(std::time::Duration::from_millis(50));
+            }
+            let snapshot = pids.lock().map(|guard| guard.clone()).unwrap_or_default();
+            for index in (0..commands.len()).rev() {
+                let pid = snapshot.get(index).copied().flatten();
+                stop_one(index, generations[index], pid, &commands[index], &tx);
+            }
+            if let Ok(mut guard) = pids.lock() {
+                guard.fill(None);
+            }
+            let _ = tx.send(Event::ExitReady);
+        });
+    }
+
+    fn stop_leftover_processes(&self) {
+        let commands = self.config.commands.clone();
+        let snapshot = self.pids.lock().map(|guard| guard.clone()).unwrap_or_default();
+        for index in (0..commands.len()).rev() {
+            if let Some(pid) = snapshot.get(index).copied().flatten() {
+                stop_one(index, self.current_generation(index), Some(pid), &commands[index], &self.tx);
+            }
+        }
     }
 
     fn command_running(&self, index: usize) -> bool {
@@ -197,7 +260,17 @@ impl LauncherApp {
                     }
                 }
                 Event::Footer(text) => self.footer = text,
-                Event::Idle => self.busy = false,
+                Event::Idle => {
+                    if !self.pending_exit {
+                        self.busy = false;
+                    }
+                }
+                Event::ExitReady => {
+                    self.busy = false;
+                    if self.pending_exit {
+                        self.allow_close = true;
+                    }
+                }
             }
         }
     }
@@ -243,7 +316,7 @@ impl LauncherApp {
         let tx = self.tx.clone();
         let abort = self.abort.clone();
         let pids = self.pids.clone();
-        thread::spawn(move || {
+        self.spawn_job(move || {
             let total = commands
                 .iter()
                 .enumerate()
@@ -322,7 +395,7 @@ impl LauncherApp {
         let total = self.config.commands.len();
         let tx = self.tx.clone();
         let pids = self.pids.clone();
-        thread::spawn(move || {
+        self.spawn_job(move || {
             match start_one(index, generation, total, &cmd, &tx) {
                 Ok(pid) => {
                     if let Ok(mut guard) = pids.lock()
@@ -356,7 +429,7 @@ impl LauncherApp {
         let generation = self.current_generation(index);
         let tx = self.tx.clone();
         let pids = self.pids.clone();
-        thread::spawn(move || {
+        self.spawn_job(move || {
             let pid = pids
                 .lock()
                 .ok()
@@ -394,7 +467,7 @@ impl LauncherApp {
         let total = self.config.commands.len();
         let tx = self.tx.clone();
         let pids = self.pids.clone();
-        thread::spawn(move || {
+        self.spawn_job(move || {
             let pid = pids
                 .lock()
                 .ok()
@@ -437,7 +510,7 @@ impl LauncherApp {
             .collect();
         let tx = self.tx.clone();
         let pids = self.pids.clone();
-        thread::spawn(move || {
+        self.spawn_job(move || {
             let snapshot = pids.lock().map(|g| g.clone()).unwrap_or_default();
             for index in (0..commands.len()).rev() {
                 let pid = snapshot.get(index).copied().flatten();
@@ -472,7 +545,7 @@ impl LauncherApp {
         let tx = self.tx.clone();
         let pids = self.pids.clone();
         let abort = self.abort.clone();
-        thread::spawn(move || {
+        self.spawn_job(move || {
             let snapshot = pids.lock().map(|g| g.clone()).unwrap_or_default();
             for index in (0..commands.len()).rev() {
                 let pid = snapshot.get(index).copied().flatten();
@@ -785,12 +858,19 @@ impl App for LauncherApp {
         }
 
         if ctx.input(|i| i.viewport().close_requested()) && !self.allow_close {
-            if self.any_running() {
-                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            if self.pending_exit {
+                self.footer = "正在停止命令，完成后关闭窗口…".into();
+            } else if self.needs_stop_before_close() {
                 self.confirm_exit = true;
             } else {
                 self.allow_close = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
+        }
+
+        if self.pending_exit && self.allow_close {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
 
         match self.page {
@@ -810,16 +890,25 @@ impl App for LauncherApp {
                             self.confirm_exit = false;
                         }
                         if ui.button("退出").clicked() {
-                            self.confirm_exit = false;
-                            self.allow_close = true;
-                            self.stop_all();
-                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                            self.begin_exit();
                         }
                     });
                 });
         }
 
         ctx.request_repaint_after(std::time::Duration::from_millis(80));
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.stop_leftover_processes();
+    }
+}
+
+struct JobGuard(Arc<AtomicUsize>);
+
+impl Drop for JobGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
