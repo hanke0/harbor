@@ -616,244 +616,353 @@ impl LauncherApp {
     }
 
     fn ui_logs(&mut self, ctx: &egui::Context) {
-        egui::TopBottomPanel::top("header").show(ctx, |ui| {
-            ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                ui.heading(config::app_name());
-                ui.label(
-                    RichText::new(format!(
-                        "启动命令来自同目录 {}.ini，可在配置页修改",
-                        config::app_name()
-                    ))
-                    .color(Color32::from_rgb(154, 154, 154)),
-                );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let settings = ui.add_enabled(!self.busy, egui::Button::new("配置"));
-                    let settings = if self.any_running() {
-                        settings.on_hover_text("请先停止全部命令，再修改配置。")
-                    } else {
-                        settings
-                    };
-                    if settings.clicked() {
-                        self.open_settings();
-                    }
-                    if ui
-                        .add_enabled(!self.busy, egui::Button::new("全部停止"))
+        egui::TopBottomPanel::top("header")
+            .frame(panel_frame())
+            .show(ctx, |ui| {
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.heading(config::app_name());
+                    ui.label(
+                        RichText::new("本地命令启动器")
+                            .color(MUTED)
+                            .size(13.0),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let settings = ui.add_enabled(!self.busy, egui::Button::new("配置"));
+                        let settings = if self.any_running() {
+                            settings.on_hover_text("请先停止全部命令，再修改配置。")
+                        } else {
+                            settings
+                        };
+                        if settings.clicked() {
+                            self.open_settings();
+                        }
+                        if ui
+                            .add_enabled(!self.busy, egui::Button::new("重新启动"))
+                            .clicked()
+                        {
+                            self.restart_all();
+                        }
+                        if ui
+                            .add_enabled(!self.busy, egui::Button::new("全部停止"))
+                            .clicked()
+                        {
+                            self.stop_all();
+                        }
+                        if primary_button(
+                            ui,
+                            "启动全部",
+                            !self.busy && self.any_startable(),
+                        )
                         .clicked()
-                    {
-                        self.stop_all();
-                    }
-                    if ui
-                        .add_enabled(!self.busy, egui::Button::new("重新启动"))
-                        .clicked()
-                    {
-                        self.restart_all();
-                    }
-                    if ui
-                        .add_enabled(!self.busy && self.any_startable(), egui::Button::new("启动全部"))
-                        .clicked()
-                    {
-                        self.start_all();
-                    }
+                        {
+                            self.start_all();
+                        }
+                    });
+                });
+                ui.add_space(4.0);
+            });
+
+        egui::TopBottomPanel::bottom("footer")
+            .frame(panel_frame())
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(&self.footer).color(MUTED));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(
+                            RichText::new(format!("版本 {}", env!("CARGO_PKG_VERSION"))).color(MUTED),
+                        );
+                    });
                 });
             });
-            ui.add_space(6.0);
-            let mut pending = None;
-            ui.horizontal_wrapped(|ui| {
-                for (index, cmd) in self.config.commands.iter().enumerate() {
-                    let status = self
-                        .runtimes
-                        .get(index)
-                        .map(|r| r.status.as_str())
-                        .unwrap_or("未启动");
-                    let running = self.command_running(index);
-                    let selected = self.selected == index;
-                    let fill = if selected {
-                        Color32::from_rgb(36, 64, 82)
-                    } else {
-                        Color32::TRANSPARENT
-                    };
-                    let chip = egui::Frame::group(ui.style())
-                        .fill(fill)
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                status_dot(ui, status);
-                                ui.add(egui::Label::new(&cmd.name).sense(egui::Sense::click()))
-                            })
-                            .inner
-                        });
-                    let response = chip
-                        .response
-                        .interact(egui::Sense::click())
-                        .union(chip.inner)
-                        .on_hover_text(status);
-                    if response.clicked() || response.secondary_clicked() {
-                        self.selected = index;
-                    }
-                    command_context_menu(response, self.busy, running, index, &mut pending);
-                }
-            });
-            apply_command_action(self, pending);
-            ui.add_space(6.0);
-        });
 
-        egui::TopBottomPanel::bottom("footer").show(ctx, |ui| {
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                ui.label(RichText::new(&self.footer).color(Color32::from_rgb(154, 154, 154)));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        egui::SidePanel::left("log_commands")
+            .resizable(true)
+            .default_width(220.0)
+            .width_range(180.0..=320.0)
+            .frame(panel_frame())
+            .show(ctx, |ui| {
+                ui.add_space(4.0);
+                ui.label(RichText::new("命令").color(MUTED).size(12.0));
+                ui.add_space(4.0);
+                let mut pending = None;
+                if self.config.commands.is_empty() {
+                    ui.label(RichText::new("还没有命令。打开配置页添加。").color(MUTED));
+                } else {
+                    ScrollArea::vertical().show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        for (index, cmd) in self.config.commands.iter().enumerate() {
+                            let status = self
+                                .runtimes
+                                .get(index)
+                                .map(|r| r.status.as_str())
+                                .unwrap_or("未启动");
+                            let running = self.command_running(index);
+                            let selected = self.selected == index;
+                            let response = command_row(ui, &cmd.name, status, selected, cmd.enabled);
+                            if response.clicked() || response.secondary_clicked() {
+                                self.selected = index;
+                            }
+                            command_context_menu(response, self.busy, running, index, &mut pending);
+                        }
+                    });
+                }
+                apply_command_action(self, pending);
+                ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
+                    ui.add_space(4.0);
                     ui.label(
-                        RichText::new(format!("版本 {}", env!("CARGO_PKG_VERSION")))
-                            .color(Color32::from_rgb(154, 154, 154)),
+                        RichText::new("灰点未启动  绿点运行中  红点异常")
+                            .color(MUTED)
+                            .size(11.0),
+                    );
+                    ui.label(
+                        RichText::new("点击查看日志，右键可单独操作")
+                            .color(MUTED)
+                            .size(11.0),
                     );
                 });
             });
-            ui.add_space(4.0);
-        });
 
-        egui::CentralPanel::default().show(ctx, |ui| {
-            let logs = self.runtimes.get(self.selected).map(|r| &r.logs);
-            let log_count = logs.map(|items| items.len()).unwrap_or(0);
-            ScrollArea::both()
-                .stick_to_bottom(true)
-                .auto_shrink([false, false])
-                .show_rows(ui, LOG_ROW_HEIGHT, log_count.max(1), |ui, row_range| {
-                    ui.style_mut().override_font_id = Some(egui::FontId::monospace(14.0));
-                    if log_count == 0 {
-                        ui.label(
-                            RichText::new("暂无输出")
-                                .color(Color32::from_rgb(154, 154, 154)),
-                        );
-                        return;
-                    }
-                    if let Some(logs) = logs {
-                        for row in row_range {
-                            if let Some(line) = logs.get(row) {
-                                ui.label(line);
-                            }
+        egui::CentralPanel::default()
+            .frame(content_frame())
+            .show(ctx, |ui| {
+                let Some(cmd) = self.config.commands.get(self.selected) else {
+                    ui.centered_and_justified(|ui| {
+                        ui.label(RichText::new("添加命令后，就可以在这里查看输出。").color(MUTED));
+                    });
+                    return;
+                };
+                let cmd_name = cmd.name.clone();
+                let cmd_enabled = cmd.enabled;
+                let status = self
+                    .runtimes
+                    .get(self.selected)
+                    .map(|runtime| runtime.status.clone())
+                    .unwrap_or_else(|| "未启动".into());
+                let running = self.command_running(self.selected);
+                let selected = self.selected;
+                ui.horizontal(|ui| {
+                    status_dot(ui, &status);
+                    ui.heading(&cmd_name);
+                    ui.label(RichText::new(&status).color(MUTED));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .add_enabled(!self.busy, egui::Button::new("重启"))
+                            .clicked()
+                        {
+                            self.restart_command(selected);
                         }
-                    }
+                        if ui
+                            .add_enabled(!self.busy && running, egui::Button::new("停止"))
+                            .clicked()
+                        {
+                            self.stop_command(selected);
+                        }
+                        if primary_button(ui, "启动", !self.busy && !running && cmd_enabled).clicked()
+                        {
+                            self.start_command(selected);
+                        }
+                    });
                 });
-        });
+                ui.add_space(6.0);
+                ui.separator();
+                ui.add_space(4.0);
+
+                let logs = self.runtimes.get(self.selected).map(|r| &r.logs);
+                let log_count = logs.map(|items| items.len()).unwrap_or(0);
+                let log_height = ui.available_height();
+                egui::Frame::new()
+                    .fill(LOG_BG)
+                    .corner_radius(8.0)
+                    .inner_margin(10.0)
+                    .show(ui, |ui| {
+                        ui.set_min_height((log_height - 20.0).max(120.0));
+                        ScrollArea::both()
+                            .stick_to_bottom(true)
+                            .auto_shrink([false, false])
+                            .show_rows(ui, LOG_ROW_HEIGHT, log_count.max(1), |ui, row_range| {
+                                ui.style_mut().override_font_id =
+                                    Some(egui::FontId::monospace(13.5));
+                                ui.style_mut().interaction.selectable_labels = true;
+                                if log_count == 0 {
+                                    ui.label(
+                                        RichText::new(if running {
+                                            "正在等待输出…"
+                                        } else {
+                                            "还没有输出。启动后，日志会显示在这里。"
+                                        })
+                                        .color(MUTED),
+                                    );
+                                    return;
+                                }
+                                if let Some(logs) = logs {
+                                    for row in row_range {
+                                        if let Some(line) = logs.get(row) {
+                                            ui.label(line);
+                                        }
+                                    }
+                                }
+                            });
+                    });
+            });
     }
 
     fn ui_settings(&mut self, ctx: &egui::Context) {
-        egui::TopBottomPanel::top("settings_header").show(ctx, |ui| {
-            ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                ui.heading("启动命令配置");
-                ui.label(
-                    RichText::new(config::ini_path().display().to_string())
-                        .color(Color32::from_rgb(154, 154, 154)),
-                );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("保存").clicked() {
-                        self.save_settings();
-                    }
-                    if ui.button("返回").clicked() {
-                        self.page = Page::Logs;
-                    }
-                });
-            });
-            ui.add_space(6.0);
-        });
-
-        egui::TopBottomPanel::bottom("settings_footer").show(ctx, |ui| {
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        let dirty = self.draft != self.config;
+        egui::TopBottomPanel::top("settings_header")
+            .frame(panel_frame())
+            .show(ctx, |ui| {
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.heading("配置");
                     ui.label(
-                        RichText::new(format!("版本 {}", env!("CARGO_PKG_VERSION")))
-                            .color(Color32::from_rgb(154, 154, 154)),
+                        RichText::new(config::ini_path().display().to_string())
+                            .color(MUTED)
+                            .size(12.0),
                     );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if primary_button(ui, "保存", true).clicked() {
+                            self.save_settings();
+                        }
+                        if ui.button("返回").clicked() {
+                            self.page = Page::Logs;
+                        }
+                    });
+                });
+                ui.add_space(4.0);
+            });
+
+        egui::TopBottomPanel::bottom("settings_footer")
+            .frame(panel_frame())
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    if dirty {
+                        ui.label(RichText::new("有未保存的修改").color(Color32::from_rgb(210, 153, 34)));
+                    } else {
+                        ui.label(RichText::new("修改后记得保存").color(MUTED));
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(
+                            RichText::new(format!("版本 {}", env!("CARGO_PKG_VERSION"))).color(MUTED),
+                        );
+                    });
                 });
             });
-            ui.add_space(4.0);
-        });
 
         egui::SidePanel::left("command_list")
             .resizable(true)
             .default_width(240.0)
+            .width_range(200.0..=340.0)
+            .frame(panel_frame())
             .show(ctx, |ui| {
+                ui.add_space(2.0);
                 ui.horizontal(|ui| {
-                    if ui.button("添加").clicked() {
-                        self.draft.commands.push(CommandConfig::default());
-                        self.settings_index = self.draft.commands.len() - 1;
-                    }
+                    ui.label(RichText::new("命令列表").color(MUTED).size(12.0));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .add_sized([56.0, 28.0], egui::Button::new("添加"))
+                            .clicked()
+                        {
+                            self.draft.commands.push(CommandConfig::default());
+                            self.settings_index = self.draft.commands.len() - 1;
+                        }
+                    });
+                });
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    let gap = 8.0;
+                    let width = ((ui.available_width() - gap * 2.0) / 3.0).floor();
+                    ui.spacing_mut().item_spacing.x = gap;
                     if ui
-                        .add_enabled(!self.draft.commands.is_empty(), egui::Button::new("删除"))
+                        .add_enabled_ui(self.settings_index > 0, |ui| {
+                            ui.add_sized([width, 28.0], egui::Button::new("上移"))
+                        })
+                        .inner
                         .clicked()
                     {
-                        if self.settings_index < self.draft.commands.len() {
-                            self.draft.commands.remove(self.settings_index);
-                            if self.settings_index >= self.draft.commands.len() {
-                                self.settings_index = self.draft.commands.len().saturating_sub(1);
-                            }
-                        }
-                    }
-                });
-                ui.horizontal(|ui| {
-                    if ui.button("上移").clicked() && self.settings_index > 0 {
                         self.draft
                             .commands
                             .swap(self.settings_index, self.settings_index - 1);
                         self.settings_index -= 1;
                     }
-                    if ui.button("下移").clicked()
-                        && self.settings_index + 1 < self.draft.commands.len()
+                    if ui
+                        .add_enabled_ui(
+                            self.settings_index + 1 < self.draft.commands.len(),
+                            |ui| ui.add_sized([width, 28.0], egui::Button::new("下移")),
+                        )
+                        .inner
+                        .clicked()
                     {
                         self.draft
                             .commands
                             .swap(self.settings_index, self.settings_index + 1);
                         self.settings_index += 1;
                     }
+                    if ui
+                        .add_enabled_ui(!self.draft.commands.is_empty(), |ui| {
+                            ui.add_sized([width, 28.0], egui::Button::new("删除"))
+                        })
+                        .inner
+                        .clicked()
+                        && self.settings_index < self.draft.commands.len()
+                    {
+                        self.draft.commands.remove(self.settings_index);
+                        if self.settings_index >= self.draft.commands.len() {
+                            self.settings_index = self.draft.commands.len().saturating_sub(1);
+                        }
+                    }
                 });
-                ui.separator();
+                ui.add_space(10.0);
                 ScrollArea::vertical().show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
                     for (index, cmd) in self.draft.commands.iter().enumerate() {
-                        let label = if cmd.enabled {
-                            cmd.name.clone()
-                        } else {
-                            format!("{}（停用）", cmd.name)
-                        };
-                        if ui
-                            .selectable_label(self.settings_index == index, label)
-                            .clicked()
-                        {
+                        let selected = self.settings_index == index;
+                        let response = settings_row(ui, &cmd.name, selected, cmd.enabled);
+                        if response.clicked() {
                             self.settings_index = index;
                         }
                     }
                 });
             });
 
-        egui::CentralPanel::default().show(ctx, |ui| {
-            ui.checkbox(&mut self.draft.auto_start, "打开程序后自动启动");
-            ui.separator();
-            if let Some(cmd) = self.draft.commands.get_mut(self.settings_index) {
-                ui.checkbox(&mut cmd.enabled, "启用这条命令");
-                labeled_edit(ui, "名称", &mut cmd.name);
-                labeled_edit(ui, "工作目录", &mut cmd.workdir);
-                labeled_multiline(ui, "启动前命令", &mut cmd.before);
-                labeled_multiline(ui, "启动命令", &mut cmd.command);
-                labeled_multiline(ui, "停止命令", &mut cmd.stop_command);
-                ui.horizontal(|ui| {
-                    ui.label("启动后等待(毫秒)");
-                    let mut delay = cmd.delay_ms.to_string();
-                    if ui.text_edit_singleline(&mut delay).changed() {
-                        cmd.delay_ms = delay.parse().unwrap_or(0);
+        egui::CentralPanel::default()
+            .frame(content_frame())
+            .show(ctx, |ui| {
+                ScrollArea::vertical().show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    ui.checkbox(&mut self.draft.auto_start, "打开程序后自动启动已启用的命令");
+                    ui.add_space(16.0);
+                    ui.separator();
+                    ui.add_space(16.0);
+                    if let Some(cmd) = self.draft.commands.get_mut(self.settings_index) {
+                        ui.checkbox(&mut cmd.enabled, "启用这条命令");
+                        ui.add_space(20.0);
+                        labeled_edit(ui, "名称", &mut cmd.name);
+                        labeled_edit(ui, "工作目录", &mut cmd.workdir);
+                        labeled_multiline(ui, "启动前命令", &mut cmd.before);
+                        labeled_multiline(ui, "启动命令", &mut cmd.command);
+                        labeled_multiline(ui, "停止命令", &mut cmd.stop_command);
+                        let mut delay = cmd.delay_ms.to_string();
+                        labeled_edit(ui, "启动后等待（毫秒）", &mut delay);
+                        if let Ok(value) = delay.parse() {
+                            cmd.delay_ms = value;
+                        }
+                        ui.label(
+                            RichText::new(
+                                "工作目录留空时，使用程序所在目录。命令会在后台运行，不会弹出窗口。",
+                            )
+                            .color(MUTED)
+                            .size(12.0),
+                        );
+                    } else {
+                        ui.label(RichText::new("先在左侧添加一条命令。").color(MUTED));
+                    }
+                    if !self.settings_error.is_empty() {
+                        ui.add_space(12.0);
+                        ui.colored_label(Color32::from_rgb(248, 81, 73), &self.settings_error);
                     }
                 });
-                ui.label(
-                    RichText::new("工作目录留空时，使用 exe 所在目录。命令通过隐藏的 cmd 执行，不会弹出窗口。")
-                        .color(Color32::from_rgb(154, 154, 154)),
-                );
-            } else {
-                ui.label("请先添加一条启动命令。");
-            }
-            if !self.settings_error.is_empty() {
-                ui.colored_label(Color32::from_rgb(248, 81, 73), &self.settings_error);
-            }
-        });
+            });
     }
 }
 
@@ -975,30 +1084,142 @@ fn apply_command_action(app: &mut LauncherApp, pending: Option<(usize, u8)>) {
     }
 }
 
-fn labeled_edit(ui: &mut egui::Ui, label: &str, value: &mut String) {
-    ui.horizontal(|ui| {
-        ui.label(label);
-        ui.add(egui::TextEdit::singleline(value).desired_width(f32::INFINITY));
-    });
+const MUTED: Color32 = Color32::from_rgb(154, 164, 172);
+const ACCENT: Color32 = Color32::from_rgb(46, 160, 168);
+const SELECTED: Color32 = Color32::from_rgb(32, 58, 68);
+const PANEL: Color32 = Color32::from_rgb(22, 28, 34);
+const CONTENT: Color32 = Color32::from_rgb(16, 20, 24);
+const LOG_BG: Color32 = Color32::from_rgb(12, 16, 20);
+const INPUT_BG: Color32 = Color32::from_rgb(28, 36, 44);
+
+fn panel_frame() -> egui::Frame {
+    egui::Frame::new()
+        .fill(PANEL)
+        .inner_margin(egui::Margin::symmetric(12, 8))
 }
 
-fn labeled_multiline(ui: &mut egui::Ui, label: &str, value: &mut String) {
-    ui.label(label);
-    ui.add(
-        egui::TextEdit::multiline(value)
-            .desired_width(f32::INFINITY)
-            .desired_rows(2),
+fn content_frame() -> egui::Frame {
+    egui::Frame::new()
+        .fill(CONTENT)
+        .inner_margin(egui::Margin::symmetric(16, 12))
+}
+
+fn primary_button(ui: &mut egui::Ui, label: &str, enabled: bool) -> egui::Response {
+    ui.add_enabled(
+        enabled,
+        egui::Button::new(RichText::new(label).color(Color32::WHITE)).fill(ACCENT),
+    )
+}
+
+fn command_row(
+    ui: &mut egui::Ui,
+    name: &str,
+    status: &str,
+    selected: bool,
+    enabled: bool,
+) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(
+        egui::vec2(ui.available_width(), 34.0),
+        egui::Sense::click(),
     );
+    paint_row_bg(ui, rect, selected, response.hovered());
+    let dot_center = egui::pos2(rect.left() + 16.0, rect.center().y);
+    ui.painter()
+        .circle_filled(dot_center, 4.0, status_color(status));
+    let text_color = if enabled {
+        Color32::from_rgb(230, 234, 238)
+    } else {
+        MUTED
+    };
+    ui.painter().text(
+        egui::pos2(rect.left() + 30.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        name,
+        egui::FontId::proportional(14.0),
+        text_color,
+    );
+    response.on_hover_text(status)
 }
 
-fn status_dot(ui: &mut egui::Ui, status: &str) {
-    let color = match status {
+fn settings_row(ui: &mut egui::Ui, name: &str, selected: bool, enabled: bool) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(
+        egui::vec2(ui.available_width(), 34.0),
+        egui::Sense::click(),
+    );
+    paint_row_bg(ui, rect, selected, response.hovered());
+    let text_color = if enabled {
+        Color32::from_rgb(230, 234, 238)
+    } else {
+        MUTED
+    };
+    ui.painter().text(
+        egui::pos2(rect.left() + 12.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        name,
+        egui::FontId::proportional(14.0),
+        text_color,
+    );
+    if !enabled {
+        ui.painter().text(
+            egui::pos2(rect.right() - 12.0, rect.center().y),
+            egui::Align2::RIGHT_CENTER,
+            "停用",
+            egui::FontId::proportional(12.0),
+            MUTED,
+        );
+    }
+    response
+}
+
+fn paint_row_bg(ui: &egui::Ui, rect: egui::Rect, selected: bool, hovered: bool) {
+    let fill = if selected {
+        SELECTED
+    } else if hovered {
+        Color32::from_rgb(28, 36, 44)
+    } else {
+        return;
+    };
+    ui.painter().rect_filled(rect, 8.0, fill);
+}
+
+fn status_color(status: &str) -> Color32 {
+    match status {
         "运行中" | "启动中" => Color32::from_rgb(63, 185, 80),
         "失败" | "已退出" => Color32::from_rgb(248, 81, 73),
         _ => Color32::from_rgb(154, 154, 154),
-    };
+    }
+}
+
+fn input_field(edit: egui::TextEdit<'_>) -> egui::TextEdit<'_> {
+    edit.background_color(INPUT_BG)
+        .margin(egui::Margin::symmetric(12, 8))
+        .min_size(egui::vec2(0.0, 34.0))
+}
+
+fn labeled_edit(ui: &mut egui::Ui, label: &str, value: &mut String) {
+    ui.label(RichText::new(label).color(MUTED).size(12.0));
+    ui.add_space(6.0);
+    ui.add(input_field(
+        egui::TextEdit::singleline(value).desired_width(f32::INFINITY),
+    ));
+    ui.add_space(20.0);
+}
+
+fn labeled_multiline(ui: &mut egui::Ui, label: &str, value: &mut String) {
+    ui.label(RichText::new(label).color(MUTED).size(12.0));
+    ui.add_space(6.0);
+    ui.add(input_field(
+        egui::TextEdit::multiline(value)
+            .desired_width(f32::INFINITY)
+            .desired_rows(3),
+    ));
+    ui.add_space(20.0);
+}
+
+fn status_dot(ui: &mut egui::Ui, status: &str) {
     let (rect, _) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
-    ui.painter().circle_filled(rect.center(), 4.0, color);
+    ui.painter()
+        .circle_filled(rect.center(), 4.0, status_color(status));
 }
 
 fn setup_fonts(ctx: &egui::Context) {
@@ -1028,9 +1249,30 @@ fn setup_fonts(ctx: &egui::Context) {
 fn setup_style(ctx: &egui::Context) {
     let mut style = (*ctx.style()).clone();
     style.spacing.item_spacing = egui::vec2(8.0, 6.0);
-    style.spacing.button_padding = egui::vec2(10.0, 6.0);
+    style.spacing.button_padding = egui::vec2(12.0, 6.0);
+    style.spacing.window_margin = egui::Margin::same(12);
+    style.interaction.selectable_labels = false;
     ctx.set_style(style);
-    ctx.set_visuals(egui::Visuals::dark());
+
+    let mut visuals = egui::Visuals::dark();
+    visuals.panel_fill = PANEL;
+    visuals.window_fill = PANEL;
+    visuals.extreme_bg_color = INPUT_BG;
+    visuals.faint_bg_color = Color32::from_rgb(28, 36, 44);
+    visuals.widgets.inactive.bg_fill = INPUT_BG;
+    visuals.widgets.inactive.weak_bg_fill = INPUT_BG;
+    visuals.widgets.inactive.bg_stroke = egui::Stroke::new(1.0, Color32::from_rgb(58, 72, 82));
+    visuals.widgets.hovered.bg_fill = Color32::from_rgb(36, 46, 54);
+    visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.0, ACCENT);
+    visuals.widgets.active.bg_fill = Color32::from_rgb(36, 46, 54);
+    visuals.widgets.active.bg_stroke = egui::Stroke::new(1.0, ACCENT);
+    visuals.widgets.inactive.corner_radius = 6.0.into();
+    visuals.widgets.hovered.corner_radius = 6.0.into();
+    visuals.widgets.active.corner_radius = 6.0.into();
+    visuals.widgets.open.corner_radius = 6.0.into();
+    visuals.selection.bg_fill = SELECTED;
+    visuals.hyperlink_color = ACCENT;
+    ctx.set_visuals(visuals);
 }
 
 fn enable_dpi_awareness() {

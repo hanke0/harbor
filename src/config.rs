@@ -2,7 +2,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CommandConfig {
     pub name: String,
     pub enabled: bool,
@@ -27,7 +27,7 @@ impl Default for CommandConfig {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LauncherConfig {
     pub auto_start: bool,
     pub commands: Vec<CommandConfig>,
