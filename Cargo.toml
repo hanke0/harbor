@@ -2,6 +2,8 @@
 name = "harbor"
 version = "0.1.0"
 edition = "2024"
+description = "Windows launcher that runs local commands without extra CMD windows"
+build = "build.rs"
 
 [[bin]]
 name = "Harbor"
@@ -10,6 +12,9 @@ path = "src/main.rs"
 [dependencies]
 eframe = "0.33.3"
 egui = "0.33.3"
+
+[build-dependencies]
+winresource = "0.1"
 
 [profile.release]
 lto = true

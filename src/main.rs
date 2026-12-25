@@ -750,11 +750,13 @@ impl LauncherApp {
 
         egui::TopBottomPanel::bottom("settings_footer").show(ctx, |ui| {
             ui.add_space(4.0);
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.label(
-                    RichText::new(format!("版本 {}", env!("CARGO_PKG_VERSION")))
-                        .color(Color32::from_rgb(154, 154, 154)),
-                );
+            ui.horizontal(|ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(
+                        RichText::new(format!("版本 {}", env!("CARGO_PKG_VERSION")))
+                            .color(Color32::from_rgb(154, 154, 154)),
+                    );
+                });
             });
             ui.add_space(4.0);
         });
@@ -1120,7 +1122,12 @@ fn main() -> eframe::Result {
         viewport: egui::ViewportBuilder::default()
             .with_title(&title)
             .with_inner_size([1200.0, 800.0])
-            .with_min_inner_size([900.0, 600.0]),
+            .with_min_inner_size([900.0, 600.0])
+            .with_icon(egui::IconData {
+                rgba: include_bytes!("../assets/harbor-64.rgba").to_vec(),
+                width: 64,
+                height: 64,
+            }),
         centered: true,
         ..Default::default()
     };
