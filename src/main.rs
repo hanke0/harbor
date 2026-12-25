@@ -583,6 +583,10 @@ impl LauncherApp {
     }
 
     fn open_settings(&mut self) {
+        if self.any_running() {
+            self.footer = "请先停止全部命令，再修改配置。".into();
+            return;
+        }
         self.draft = self.config.clone();
         self.settings_index = self
             .settings_index
@@ -621,7 +625,13 @@ impl LauncherApp {
                     .color(Color32::from_rgb(154, 154, 154)),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.add_enabled(!self.busy, egui::Button::new("配置")).clicked() {
+                    let settings = ui.add_enabled(!self.busy, egui::Button::new("配置"));
+                    let settings = if self.any_running() {
+                        settings.on_hover_text("请先停止全部命令，再修改配置。")
+                    } else {
+                        settings
+                    };
+                    if settings.clicked() {
                         self.open_settings();
                     }
                     if ui
