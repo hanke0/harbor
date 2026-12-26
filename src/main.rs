@@ -12,13 +12,14 @@ use std::thread;
 use eframe::egui::{self, Color32, FontData, FontDefinitions, FontFamily, RichText, ScrollArea};
 use eframe::{App, Frame, NativeOptions};
 
-use config::{load_or_create, save, CommandConfig, LauncherConfig};
-use process::{sleep_interruptible, start_one, stop_one, Event};
+use config::{CommandConfig, LauncherConfig, load_or_create, save};
+use process::{Event, sleep_interruptible, start_one, stop_one};
 
 const MAX_LOG_LINES: usize = 2000;
 const MAX_LOG_BYTES: usize = 1_000_000;
 const MAX_LINE_BYTES: usize = 4_096;
 const LOG_ROW_HEIGHT: f32 = 18.0;
+const TOOLBAR_HEIGHT: f32 = 32.0;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Page {
@@ -105,6 +106,14 @@ struct LauncherApp {
     rx: Receiver<Event>,
     settings_error: String,
     keep_awake: bool,
+    log_search: String,
+    log_match_index: usize,
+    log_jump_match: bool,
+    focus_log_search: bool,
+    log_selection: String,
+    log_selection_index: usize,
+    log_cursor_range: Option<egui::text::CCursorRange>,
+    log_view_id: Option<egui::Id>,
 }
 
 impl LauncherApp {
@@ -136,7 +145,33 @@ impl LauncherApp {
             rx,
             settings_error: String::new(),
             keep_awake: false,
+            log_search: String::new(),
+            log_match_index: 0,
+            log_jump_match: false,
+            focus_log_search: false,
+            log_selection: String::new(),
+            log_selection_index: 0,
+            log_cursor_range: None,
+            log_view_id: None,
         }
+    }
+
+    fn current_log_text(&self) -> String {
+        self.runtimes
+            .get(self.selected)
+            .map(|runtime| join_logs(&runtime.logs))
+            .unwrap_or_default()
+    }
+
+    fn copy_current_logs(&mut self, ctx: &egui::Context) {
+        let text = self.current_log_text();
+        if text.is_empty() {
+            self.footer = "当前没有可复制的日志。".into();
+            return;
+        }
+        let lines = text.lines().count().max(1);
+        ctx.copy_text(text);
+        self.footer = format!("已复制全部日志（{lines} 行）。");
     }
 
     fn toggle_keep_awake(&mut self) {
@@ -208,10 +243,20 @@ impl LauncherApp {
 
     fn stop_leftover_processes(&self) {
         let commands = self.config.commands.clone();
-        let snapshot = self.pids.lock().map(|guard| guard.clone()).unwrap_or_default();
+        let snapshot = self
+            .pids
+            .lock()
+            .map(|guard| guard.clone())
+            .unwrap_or_default();
         for index in (0..commands.len()).rev() {
             if let Some(pid) = snapshot.get(index).copied().flatten() {
-                stop_one(index, self.current_generation(index), Some(pid), &commands[index], &self.tx);
+                stop_one(
+                    index,
+                    self.current_generation(index),
+                    Some(pid),
+                    &commands[index],
+                    &self.tx,
+                );
             }
         }
     }
@@ -221,9 +266,11 @@ impl LauncherApp {
     }
 
     fn any_startable(&self) -> bool {
-        self.config.commands.iter().enumerate().any(|(index, cmd)| {
-            cmd.enabled && !self.command_running(index)
-        })
+        self.config
+            .commands
+            .iter()
+            .enumerate()
+            .any(|(index, cmd)| cmd.enabled && !self.command_running(index))
     }
 
     fn current_generation(&self, index: usize) -> u64 {
@@ -294,7 +341,12 @@ impl LauncherApp {
     }
 
     fn rebuild_runtimes(&mut self) {
-        self.runtimes = self.config.commands.iter().map(|_| RuntimeCmd::new()).collect();
+        self.runtimes = self
+            .config
+            .commands
+            .iter()
+            .map(|_| RuntimeCmd::new())
+            .collect();
         if let Ok(mut pids) = self.pids.lock() {
             *pids = vec![None; self.config.commands.len()];
         }
@@ -638,11 +690,7 @@ impl LauncherApp {
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
                     ui.heading(config::app_name());
-                    ui.label(
-                        RichText::new("本地命令启动器")
-                            .color(MUTED)
-                            .size(13.0),
-                    );
+                    ui.label(RichText::new("本地命令启动器").color(MUTED).size(13.0));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let settings = ui.add_enabled(!self.busy, egui::Button::new("配置"));
                         let settings = if self.any_running() {
@@ -678,12 +726,8 @@ impl LauncherApp {
                         {
                             self.stop_all();
                         }
-                        if primary_button(
-                            ui,
-                            "启动全部",
-                            !self.busy && self.any_startable(),
-                        )
-                        .clicked()
+                        if primary_button(ui, "启动全部", !self.busy && self.any_startable())
+                            .clicked()
                         {
                             self.start_all();
                         }
@@ -699,7 +743,8 @@ impl LauncherApp {
                     ui.label(RichText::new(&self.footer).color(MUTED));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.label(
-                            RichText::new(format!("版本 {}", env!("CARGO_PKG_VERSION"))).color(MUTED),
+                            RichText::new(format!("版本 {}", env!("CARGO_PKG_VERSION")))
+                                .color(MUTED),
                         );
                     });
                 });
@@ -728,7 +773,8 @@ impl LauncherApp {
                                 .unwrap_or("未启动");
                             let running = self.command_running(index);
                             let selected = self.selected == index;
-                            let response = command_row(ui, &cmd.name, status, selected, cmd.enabled);
+                            let response =
+                                command_row(ui, &cmd.name, status, selected, cmd.enabled);
                             if response.clicked() || response.secondary_clicked() {
                                 self.selected = index;
                             }
@@ -787,7 +833,8 @@ impl LauncherApp {
                         {
                             self.stop_command(selected);
                         }
-                        if primary_button(ui, "启动", !self.busy && !running && cmd_enabled).clicked()
+                        if primary_button(ui, "启动", !self.busy && !running && cmd_enabled)
+                            .clicked()
                         {
                             self.start_command(selected);
                         }
@@ -797,42 +844,227 @@ impl LauncherApp {
                 ui.separator();
                 ui.add_space(4.0);
 
-                let logs = self.runtimes.get(self.selected).map(|r| &r.logs);
-                let log_count = logs.map(|items| items.len()).unwrap_or(0);
+                if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::F)) {
+                    self.focus_log_search = true;
+                }
+
+                let log_text = self.current_log_text();
+                let mut matches = find_log_matches(&log_text, &self.log_search);
+
+                ui.horizontal(|ui| {
+                    ui.set_min_height(TOOLBAR_HEIGHT);
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    let previous_search = self.log_search.clone();
+                    let search = ui.add_sized(
+                        [280.0, TOOLBAR_HEIGHT],
+                        egui::TextEdit::singleline(&mut self.log_search)
+                            .id_salt("log_search")
+                            .hint_text("搜索日志")
+                            .background_color(INPUT_BG)
+                            .margin(egui::Margin::symmetric(10, 6))
+                            .vertical_align(egui::Align::Center),
+                    );
+                    if self.focus_log_search {
+                        search.request_focus();
+                        self.focus_log_search = false;
+                    }
+                    if self.log_search != previous_search {
+                        matches = find_log_matches(&log_text, &self.log_search);
+                        self.log_match_index = 0;
+                        self.log_jump_match = !self.log_search.is_empty();
+                    }
+                    if self.log_match_index >= matches.len() {
+                        self.log_match_index = matches.len().saturating_sub(1);
+                    }
+                    if search.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                        search.request_focus();
+                        if !matches.is_empty() {
+                            if ui.input(|i| i.modifiers.shift) {
+                                self.log_match_index = if self.log_match_index == 0 {
+                                    matches.len() - 1
+                                } else {
+                                    self.log_match_index - 1
+                                };
+                            } else {
+                                self.log_match_index = (self.log_match_index + 1) % matches.len();
+                            }
+                            self.log_jump_match = true;
+                        }
+                    }
+                    if !self.log_search.is_empty() && matches.is_empty() {
+                        ui.label(RichText::new("无匹配").color(MUTED).size(12.0));
+                    } else if !matches.is_empty() {
+                        ui.label(
+                            RichText::new(format!(
+                                "{}/{}",
+                                self.log_match_index + 1,
+                                matches.len()
+                            ))
+                            .color(MUTED)
+                            .size(12.0),
+                        );
+                        if chevron_button(ui, true).on_hover_text("上一处").clicked() {
+                            self.log_match_index = if self.log_match_index == 0 {
+                                matches.len() - 1
+                            } else {
+                                self.log_match_index - 1
+                            };
+                            self.log_jump_match = true;
+                        }
+                        if chevron_button(ui, false).on_hover_text("下一处").clicked() {
+                            self.log_match_index = (self.log_match_index + 1) % matches.len();
+                            self.log_jump_match = true;
+                        }
+                    }
+                });
+                ui.add_space(10.0);
+
+                if self.log_selection_index != selected {
+                    self.log_selection.clear();
+                    self.log_cursor_range = None;
+                    self.log_view_id = None;
+                    self.log_selection_index = selected;
+                }
+                let current_match = matches.get(self.log_match_index).copied();
                 let log_height = ui.available_height();
-                egui::Frame::new()
+                let jump_match = self.log_jump_match;
+                let jump_line = current_match.map(|(start, _)| line_index_at(&log_text, start));
+                let mut copied_selection = false;
+                let keep_log_selection = ctx.input(|i| {
+                    i.pointer.any_pressed()
+                        || i.pointer.any_down()
+                        || i.pointer.secondary_released()
+                }) || ctx.is_popup_open();
+                let preserve_log_highlight = ctx.input(|i| {
+                    i.pointer.secondary_down()
+                        || i.pointer.secondary_released()
+                        || i.pointer.button_pressed(egui::PointerButton::Secondary)
+                }) || ctx.is_popup_open();
+                let log_panel = egui::Frame::new()
                     .fill(LOG_BG)
                     .corner_radius(8.0)
-                    .inner_margin(10.0)
+                    .inner_margin(12.0)
                     .show(ui, |ui| {
-                        ui.set_min_height((log_height - 20.0).max(120.0));
+                        ui.set_min_height((log_height - 24.0).max(120.0));
+                        if log_text.is_empty() {
+                            ui.label(
+                                RichText::new(if running {
+                                    "正在等待输出…"
+                                } else {
+                                    "还没有输出。启动后，日志会显示在这里。"
+                                })
+                                .color(MUTED),
+                            );
+                            return;
+                        }
+
                         ScrollArea::both()
-                            .stick_to_bottom(true)
+                            .id_salt(("log_scroll", selected))
+                            .stick_to_bottom(self.log_search.is_empty())
                             .auto_shrink([false, false])
-                            .show_rows(ui, LOG_ROW_HEIGHT, log_count.max(1), |ui, row_range| {
-                                ui.style_mut().override_font_id =
-                                    Some(egui::FontId::monospace(13.5));
-                                ui.style_mut().interaction.selectable_labels = true;
-                                if log_count == 0 {
-                                    ui.label(
-                                        RichText::new(if running {
-                                            "正在等待输出…"
-                                        } else {
-                                            "还没有输出。启动后，日志会显示在这里。"
-                                        })
-                                        .color(MUTED),
-                                    );
-                                    return;
+                            .show(ui, |ui| {
+                                let mut text = log_text.as_str();
+                                let match_snapshot = matches.clone();
+                                let text_color = Color32::from_rgb(220, 226, 230);
+                                let mut layouter =
+                                    |ui: &egui::Ui,
+                                     buf: &dyn egui::TextBuffer,
+                                     _wrap_width: f32| {
+                                        let job = log_layout_job(
+                                            buf.as_str(),
+                                            &match_snapshot,
+                                            current_match,
+                                            text_color,
+                                        );
+                                        ui.fonts_mut(|fonts| fonts.layout_job(job))
+                                    };
+                                let min_size = ui.available_size();
+                                if preserve_log_highlight
+                                    && let (Some(id), Some(range)) =
+                                        (self.log_view_id, self.log_cursor_range)
+                                    && let Some(mut state) =
+                                        egui::TextEdit::load_state(ui.ctx(), id)
+                                {
+                                    state.cursor.set_char_range(Some(range));
+                                    egui::TextEdit::store_state(ui.ctx(), id, state);
                                 }
-                                if let Some(logs) = logs {
-                                    for row in row_range {
-                                        if let Some(line) = logs.get(row) {
-                                            ui.label(line);
+                                let output = egui::TextEdit::multiline(&mut text)
+                                    .id_salt(("log_view", selected))
+                                    .frame(false)
+                                    .desired_width(f32::INFINITY)
+                                    .min_size(min_size)
+                                    .font(egui::FontId::monospace(13.5))
+                                    .text_color(text_color)
+                                    .layouter(&mut layouter)
+                                    .show(ui);
+                                let response = output.response;
+                                self.log_view_id = Some(response.id);
+                                if let Some(range) =
+                                    output.cursor_range.filter(|range| !range.is_empty())
+                                {
+                                    self.log_selection = range.slice_str(&log_text).to_owned();
+                                    self.log_cursor_range = Some(range);
+                                } else if preserve_log_highlight {
+                                    if let Some(range) = self.log_cursor_range {
+                                        let mut state = output.state.clone();
+                                        state.cursor.set_char_range(Some(range));
+                                        state.store(ui.ctx(), response.id);
+                                        if output
+                                            .cursor_range
+                                            .is_none_or(|current| current.is_empty())
+                                        {
+                                            let mut galley = output.galley.clone();
+                                            egui::text_selection::visuals::paint_text_selection(
+                                                &mut galley,
+                                                ui.visuals(),
+                                                &range,
+                                                None,
+                                            );
+                                            ui.painter_at(output.text_clip_rect).galley(
+                                                output.galley_pos,
+                                                galley,
+                                                text_color,
+                                            );
                                         }
                                     }
+                                } else if !keep_log_selection && !response.context_menu_opened() {
+                                    self.log_selection.clear();
+                                    self.log_cursor_range = None;
                                 }
+                                if jump_match && let Some(line) = jump_line {
+                                    let y = response.rect.top() + line as f32 * LOG_ROW_HEIGHT;
+                                    let rect = egui::Rect::from_min_size(
+                                        egui::pos2(response.rect.left(), y),
+                                        egui::vec2(response.rect.width().max(1.0), LOG_ROW_HEIGHT),
+                                    );
+                                    ui.scroll_to_rect(rect, Some(egui::Align::Center));
+                                }
+                                let selection = self.log_selection.clone();
+                                response.context_menu(|ui| {
+                                    if ui
+                                        .add_enabled(
+                                            !selection.is_empty(),
+                                            egui::Button::new("复制"),
+                                        )
+                                        .clicked()
+                                    {
+                                        ui.ctx().copy_text(selection.clone());
+                                        copied_selection = true;
+                                        ui.close();
+                                    }
+                                });
                             });
                     });
+                if floating_copy_button(ui, log_panel.response.rect, !log_text.is_empty()).clicked()
+                {
+                    self.copy_current_logs(ui.ctx());
+                }
+                if jump_match {
+                    self.log_jump_match = false;
+                }
+                if copied_selection {
+                    self.footer = "已复制选中日志。".into();
+                }
             });
     }
 
@@ -866,13 +1098,16 @@ impl LauncherApp {
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     if dirty {
-                        ui.label(RichText::new("有未保存的修改").color(Color32::from_rgb(210, 153, 34)));
+                        ui.label(
+                            RichText::new("有未保存的修改").color(Color32::from_rgb(210, 153, 34)),
+                        );
                     } else {
                         ui.label(RichText::new("修改后记得保存").color(MUTED));
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.label(
-                            RichText::new(format!("版本 {}", env!("CARGO_PKG_VERSION"))).color(MUTED),
+                            RichText::new(format!("版本 {}", env!("CARGO_PKG_VERSION")))
+                                .color(MUTED),
                         );
                     });
                 });
@@ -915,10 +1150,9 @@ impl LauncherApp {
                         self.settings_index -= 1;
                     }
                     if ui
-                        .add_enabled_ui(
-                            self.settings_index + 1 < self.draft.commands.len(),
-                            |ui| ui.add_sized([width, 28.0], egui::Button::new("下移")),
-                        )
+                        .add_enabled_ui(self.settings_index + 1 < self.draft.commands.len(), |ui| {
+                            ui.add_sized([width, 28.0], egui::Button::new("下移"))
+                        })
                         .inner
                         .clicked()
                     {
@@ -1152,10 +1386,8 @@ fn command_row(
     selected: bool,
     enabled: bool,
 ) -> egui::Response {
-    let (rect, response) = ui.allocate_exact_size(
-        egui::vec2(ui.available_width(), 34.0),
-        egui::Sense::click(),
-    );
+    let (rect, response) =
+        ui.allocate_exact_size(egui::vec2(ui.available_width(), 34.0), egui::Sense::click());
     paint_row_bg(ui, rect, selected, response.hovered());
     let dot_center = egui::pos2(rect.left() + 16.0, rect.center().y);
     ui.painter()
@@ -1176,10 +1408,8 @@ fn command_row(
 }
 
 fn settings_row(ui: &mut egui::Ui, name: &str, selected: bool, enabled: bool) -> egui::Response {
-    let (rect, response) = ui.allocate_exact_size(
-        egui::vec2(ui.available_width(), 34.0),
-        egui::Sense::click(),
-    );
+    let (rect, response) =
+        ui.allocate_exact_size(egui::vec2(ui.available_width(), 34.0), egui::Sense::click());
     paint_row_bg(ui, rect, selected, response.hovered());
     let text_color = if enabled {
         Color32::from_rgb(230, 234, 238)
@@ -1230,6 +1460,90 @@ fn input_field(edit: egui::TextEdit<'_>) -> egui::TextEdit<'_> {
         .min_size(egui::vec2(0.0, 34.0))
 }
 
+fn chevron_button(ui: &mut egui::Ui, left: bool) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(
+        egui::vec2(TOOLBAR_HEIGHT, TOOLBAR_HEIGHT),
+        egui::Sense::click(),
+    );
+    let fill = if response.hovered() {
+        Color32::from_rgb(36, 46, 54)
+    } else {
+        INPUT_BG
+    };
+    ui.painter().rect_filled(rect, 8.0, fill);
+    ui.painter().rect_stroke(
+        rect,
+        8.0,
+        egui::Stroke::new(1.0, Color32::from_rgb(58, 72, 82)),
+        egui::StrokeKind::Inside,
+    );
+    paint_chevron(ui.painter(), rect, left, Color32::from_rgb(220, 226, 230));
+    response
+}
+
+fn floating_copy_button(ui: &mut egui::Ui, panel: egui::Rect, enabled: bool) -> egui::Response {
+    let size = egui::vec2(26.0, 26.0);
+    let rect = egui::Rect::from_min_size(
+        egui::pos2(panel.right() - size.x - 16.0, panel.top() + 8.0),
+        size,
+    );
+    let sense = if enabled {
+        egui::Sense::click()
+    } else {
+        egui::Sense::hover()
+    };
+    let response = ui.interact(rect, ui.id().with("copy_all_logs"), sense);
+    let hovered = enabled && (response.hovered() || response.is_pointer_button_down_on());
+    let fill = if hovered {
+        Color32::from_rgba_unmultiplied(40, 52, 62, 170)
+    } else {
+        Color32::TRANSPARENT
+    };
+    if hovered {
+        ui.painter().rect_filled(rect, 7.0, fill);
+    }
+    let icon = if !enabled {
+        Color32::from_rgba_unmultiplied(154, 164, 172, 90)
+    } else if hovered {
+        Color32::from_rgb(220, 226, 230)
+    } else {
+        Color32::from_rgba_unmultiplied(154, 164, 172, 150)
+    };
+    let mask = if hovered { fill } else { LOG_BG };
+    paint_copy_icon(ui.painter(), rect, mask, icon);
+    response.on_hover_text(if enabled {
+        "复制全部"
+    } else {
+        "当前没有可复制的日志"
+    })
+}
+
+fn paint_copy_icon(painter: &egui::Painter, rect: egui::Rect, fill: Color32, color: Color32) {
+    let stroke = egui::Stroke::new(1.4, color);
+    let back = egui::Rect::from_center_size(
+        rect.center() + egui::vec2(-2.2, -2.2),
+        egui::vec2(10.0, 12.0),
+    );
+    let front =
+        egui::Rect::from_center_size(rect.center() + egui::vec2(2.2, 2.2), egui::vec2(10.0, 12.0));
+    painter.rect_stroke(back, 2.0, stroke, egui::StrokeKind::Inside);
+    painter.rect_filled(front, 2.0, fill);
+    painter.rect_stroke(front, 2.0, stroke, egui::StrokeKind::Inside);
+}
+
+fn paint_chevron(painter: &egui::Painter, rect: egui::Rect, left: bool, color: Color32) {
+    let cx = rect.center().x;
+    let cy = rect.center().y;
+    let dir = if left { -1.0 } else { 1.0 };
+    let points = [
+        egui::pos2(cx - dir * 3.0, cy - 5.0),
+        egui::pos2(cx + dir * 3.0, cy),
+        egui::pos2(cx - dir * 3.0, cy + 5.0),
+    ];
+    painter.line_segment([points[0], points[1]], egui::Stroke::new(1.6, color));
+    painter.line_segment([points[1], points[2]], egui::Stroke::new(1.6, color));
+}
+
 fn labeled_edit(ui: &mut egui::Ui, label: &str, value: &mut String) {
     ui.label(RichText::new(label).color(MUTED).size(12.0));
     ui.add_space(6.0);
@@ -1254,6 +1568,114 @@ fn status_dot(ui: &mut egui::Ui, status: &str) {
     let (rect, _) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
     ui.painter()
         .circle_filled(rect.center(), 4.0, status_color(status));
+}
+
+fn join_logs(logs: &VecDeque<String>) -> String {
+    let mut out = String::new();
+    for (index, line) in logs.iter().enumerate() {
+        if index > 0 {
+            out.push('\n');
+        }
+        out.push_str(line);
+    }
+    out
+}
+
+fn chars_eq_ignore_case(left: char, right: char) -> bool {
+    left == right || left.to_lowercase().eq(right.to_lowercase())
+}
+
+fn find_log_matches(text: &str, query: &str) -> Vec<(usize, usize)> {
+    let query_chars: Vec<char> = query.chars().collect();
+    if query_chars.is_empty() || text.is_empty() {
+        return Vec::new();
+    }
+    let haystack: Vec<(usize, char)> = text.char_indices().collect();
+    if haystack.len() < query_chars.len() {
+        return Vec::new();
+    }
+    let mut matches = Vec::new();
+    let mut index = 0;
+    while index + query_chars.len() <= haystack.len() {
+        let matched = query_chars.iter().enumerate().all(|(offset, query_char)| {
+            chars_eq_ignore_case(haystack[index + offset].1, *query_char)
+        });
+        if matched {
+            let start = haystack[index].0;
+            let end = haystack
+                .get(index + query_chars.len())
+                .map(|(byte, _)| *byte)
+                .unwrap_or(text.len());
+            matches.push((start, end));
+            index += query_chars.len();
+        } else {
+            index += 1;
+        }
+    }
+    matches
+}
+
+fn line_index_at(text: &str, byte_index: usize) -> usize {
+    text.get(..byte_index)
+        .unwrap_or(text)
+        .bytes()
+        .filter(|byte| *byte == b'\n')
+        .count()
+}
+
+fn log_layout_job(
+    text: &str,
+    matches: &[(usize, usize)],
+    current: Option<(usize, usize)>,
+    text_color: Color32,
+) -> egui::text::LayoutJob {
+    let font = egui::FontId::monospace(13.5);
+    let normal = egui::TextFormat {
+        font_id: font.clone(),
+        color: text_color,
+        line_height: Some(LOG_ROW_HEIGHT),
+        ..Default::default()
+    };
+    let mut job = egui::text::LayoutJob::default();
+    job.wrap.max_width = f32::INFINITY;
+    if text.is_empty() {
+        return job;
+    }
+    if matches.is_empty() {
+        job.append(text, 0.0, normal);
+        return job;
+    }
+    let mut cursor = 0;
+    for &(start, end) in matches {
+        if start > cursor {
+            job.append(&text[cursor..start], 0.0, normal.clone());
+        }
+        let is_current = current == Some((start, end));
+        job.append(
+            &text[start..end],
+            0.0,
+            egui::TextFormat {
+                font_id: font.clone(),
+                color: if is_current {
+                    Color32::from_rgb(12, 16, 20)
+                } else {
+                    text_color
+                },
+                background: if is_current {
+                    ACCENT
+                } else {
+                    Color32::from_rgb(92, 74, 22)
+                },
+                line_height: Some(LOG_ROW_HEIGHT),
+                ..Default::default()
+            },
+        );
+        cursor = end;
+    }
+    if cursor < text.len() {
+        job.append(&text[cursor..], 0.0, normal);
+    }
+    job
 }
 
 fn setup_fonts(ctx: &egui::Context) {
@@ -1370,6 +1792,33 @@ mod log_limit_tests {
         assert!(runtime.log_bytes <= MAX_LOG_BYTES);
         assert!(runtime.logs.len() <= MAX_LOG_LINES);
     }
+
+    #[test]
+    fn joins_log_lines_for_copy() {
+        let mut runtime = RuntimeCmd::new();
+        runtime.push_log("alpha".into());
+        runtime.push_log("beta".into());
+        assert_eq!(join_logs(&runtime.logs), "alpha\nbeta");
+    }
+
+    #[test]
+    fn finds_log_matches_ignoring_ascii_case() {
+        let text = "Error: disk full\nok\nerror again";
+        assert_eq!(find_log_matches(text, "error"), vec![(0, 5), (20, 25)]);
+        assert_eq!(find_log_matches(text, "DISK"), vec![(7, 11)]);
+        assert!(find_log_matches(text, "missing").is_empty());
+        assert!(find_log_matches(text, "").is_empty());
+    }
+
+    #[test]
+    fn finds_cjk_log_matches() {
+        let text = "启动完成\n正在启动服务";
+        let matches = find_log_matches(text, "启动");
+        assert_eq!(matches.len(), 2);
+        assert_eq!(&text[matches[0].0..matches[0].1], "启动");
+        assert_eq!(&text[matches[1].0..matches[1].1], "启动");
+        assert_eq!(line_index_at(text, matches[1].0), 1);
+    }
 }
 
 struct SingleInstance {
@@ -1412,7 +1861,10 @@ fn claim_single_instance(title: &str) -> Option<SingleInstance> {
     let exe = std::env::current_exe()
         .map(|path| path.to_string_lossy().to_lowercase())
         .unwrap_or_else(|_| title.to_lowercase());
-    let mutex_name = wide(&format!("Local\\Harbor.{}", exe.replace(['\\', '/', ':'], "_")));
+    let mutex_name = wide(&format!(
+        "Local\\Harbor.{}",
+        exe.replace(['\\', '/', ':'], "_")
+    ));
     unsafe {
         let handle = CreateMutexW(std::ptr::null_mut(), 0, mutex_name.as_ptr());
         if handle.is_null() {
