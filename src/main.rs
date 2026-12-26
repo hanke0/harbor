@@ -104,6 +104,7 @@ struct LauncherApp {
     tx: SyncSender<Event>,
     rx: Receiver<Event>,
     settings_error: String,
+    keep_awake: bool,
 }
 
 impl LauncherApp {
@@ -134,6 +135,21 @@ impl LauncherApp {
             tx,
             rx,
             settings_error: String::new(),
+            keep_awake: false,
+        }
+    }
+
+    fn toggle_keep_awake(&mut self) {
+        let next = !self.keep_awake;
+        if set_keep_awake(next) {
+            self.keep_awake = next;
+            self.footer = if next {
+                "已阻止系统休眠。关闭程序后会恢复。".into()
+            } else {
+                "已恢复系统休眠。".into()
+            };
+        } else {
+            self.footer = "无法切换休眠状态。".into();
         }
     }
 
@@ -637,6 +653,19 @@ impl LauncherApp {
                         if settings.clicked() {
                             self.open_settings();
                         }
+                        let keep_awake = if self.keep_awake {
+                            primary_button(ui, "防止休眠：开", true)
+                        } else {
+                            ui.button("防止休眠")
+                        };
+                        let keep_awake = keep_awake.on_hover_text(if self.keep_awake {
+                            "正在阻止系统因空闲进入睡眠。再点一次恢复。"
+                        } else {
+                            "点击后，电脑空闲时也不会睡眠。关闭程序后恢复。"
+                        });
+                        if keep_awake.clicked() {
+                            self.toggle_keep_awake();
+                        }
                         if ui
                             .add_enabled(!self.busy, egui::Button::new("重新启动"))
                             .clicked()
@@ -994,6 +1023,10 @@ impl App for LauncherApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
 
+        if self.keep_awake {
+            let _ = set_keep_awake(true);
+        }
+
         match self.page {
             Page::Logs => self.ui_logs(ctx),
             Page::Settings => self.ui_settings(ctx),
@@ -1034,6 +1067,7 @@ impl App for LauncherApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        let _ = set_keep_awake(false);
         self.stop_leftover_processes();
     }
 }
@@ -1275,6 +1309,21 @@ fn setup_style(ctx: &egui::Context) {
     ctx.set_visuals(visuals);
 }
 
+fn set_keep_awake(enabled: bool) -> bool {
+    const ES_SYSTEM_REQUIRED: u32 = 0x0000_0001;
+    const ES_CONTINUOUS: u32 = 0x8000_0000;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn SetThreadExecutionState(es_flags: u32) -> u32;
+    }
+    let flags = if enabled {
+        ES_CONTINUOUS | ES_SYSTEM_REQUIRED
+    } else {
+        ES_CONTINUOUS
+    };
+    unsafe { SetThreadExecutionState(flags) != 0 }
+}
+
 fn enable_dpi_awareness() {
     #[link(name = "user32")]
     unsafe extern "system" {
@@ -1299,6 +1348,12 @@ mod log_limit_tests {
         assert_eq!(runtime.logs.len(), MAX_LOG_LINES);
         assert_eq!(runtime.logs.front().map(String::as_str), Some("line-50"));
         assert!(runtime.log_bytes <= MAX_LOG_BYTES);
+    }
+
+    #[test]
+    fn keep_awake_can_be_toggled() {
+        assert!(set_keep_awake(true));
+        assert!(set_keep_awake(false));
     }
 
     #[test]
